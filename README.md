@@ -1,6 +1,6 @@
 # Project Keryx
 
-Keryx AI Lite is a Discord moderation, utility, and community-assistance bot. It combines manual jail tools, a two-way modmail relay, predefined role assignment, an automated honeypot defense, and a controlled Gemini-powered `/ask` command.
+Keryx is a privacy-conscious Discord moderation, utility, and community-assistance bot. It combines manual jail tools, a two-way modmail relay, predefined role assignment, an automated honeypot defense, Keryx Gate image-access verification, and a controlled Gemini-powered `/ask` command.
 
 ## Features
 
@@ -11,6 +11,7 @@ Keryx AI Lite is a Discord moderation, utility, and community-assistance bot. It
 - Direct messages to Keryx open one private modmail channel per member for staff replies; later DMs reuse that ticket.
 - Messages in the honeypot channel trigger an automatic ban, staff log, seven-day message cleanup, and best-effort appeal DM.
 - `/ask` provides concise Gemini answers in one dedicated channel with persistent daily quotas and per-user cooldowns.
+- Keryx Gate grants an `Image Access` role only after a member meets the configured account-age, server-age, message-count, Rules Screening, and restriction checks.
 
 ## Requirements
 
@@ -64,6 +65,31 @@ sudo systemctl status keryx --no-pager -l
 4. Test with a disposable non-staff account before announcing the feature.
 
 Discord only allows the ban operation to remove messages from the previous seven days. Keryx cannot erase a member's complete lifetime message history through that operation.
+
+## Keryx Gate setup
+
+Keryx Gate is disabled by default. It records only a numeric count of messages it observes after being enabled; it does not retain message contents for Gate eligibility.
+
+1. Create an `Image Access` role and place it below Keryx's highest role.
+2. In the channels where images should be restricted, deny `@everyone` the **Attach Files** and **Embed Links** permissions, then allow both permissions for `Image Access`.
+3. Create a private staff channel for Gate logs.
+4. Add the role and log-channel IDs to `.env`, then set `GATE_ENABLED=true`.
+5. Restart Keryx and run `/gate-post` in the public channel where members should verify.
+
+```dotenv
+GATE_ENABLED=true
+GATE_IMAGE_ROLE_ID=your_image_access_role_id
+GATE_LOG_CHANNEL_ID=your_private_gate_log_channel_id
+GATE_ACCOUNT_AGE_MONTHS=2
+GATE_MEMBER_AGE_DAYS=2
+GATE_MESSAGE_REQUIREMENT=20
+GATE_DATABASE=keryx_gate.db
+GATE_PENDING_RETENTION_DAYS=365
+```
+
+Members are automatically approved only after their Discord account is at least two calendar months old, they have spent at least two days in the server, they have sent 20 observed server messages, they have completed Rules Screening, and they have no active Prison role. Staff can use `/gate-status`, `/gate-approve`, `/gate-deny`, and `/gate-revoke` for review and overrides.
+
+Unverified and pending Gate records are deleted automatically after 365 days of inactivity by default. Approved and denied decisions remain until staff replace them so access decisions can be applied consistently.
 
 ## AI Lite setup
 

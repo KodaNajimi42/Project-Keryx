@@ -14,8 +14,8 @@
     <nav aria-label="Policy navigation"><a href="index.html">Overview</a><a href="terms.html">Terms of Service</a></nav>
   </header>
   <main>
-    <p class="updated"><strong>Effective:</strong> October 10, 2026</p>
-    <p>This Policy explains how Keryx processes information when providing Discord moderation, modmail, honeypot, role-management, and AI-assistance features.</p>
+    <p class="updated"><strong>Effective:</strong> December 3, 2026</p>
+    <p>This Policy explains how Keryx processes information when providing Discord moderation, modmail, honeypot, role-management, Keryx Gate, and AI-assistance features.</p>
 
     <h2>1. Information Keryx processes</h2>
     <ul>
@@ -25,6 +25,7 @@
       <li><strong>Honeypot events:</strong> the triggering user, message content, channel and message IDs, ban reason, and whether an appeal notice was delivered.</li>
       <li><strong>AI interactions:</strong> the user’s question, the generated answer, user ID, selected provider and model, and remaining daily allowance.</li>
       <li><strong>Quota records:</strong> user ID, UTC date, and request count stored locally to enforce daily AI limits.</li>
+      <li><strong>Keryx Gate records:</strong> user ID, numeric count of messages observed by Keryx in the server, Gate status, staff-entered decision reason, and record update time. Keryx Gate does not store message text for this purpose.</li>
       <li><strong>Technical logs:</strong> service status and error details. Secrets are not intentionally written to logs.</li>
     </ul>
 
@@ -47,6 +48,7 @@
     <h2>5. Retention</h2>
     <ul>
       <li>Local AI quota counters are automatically deleted after the configured retention period, which defaults to 30 days.</li>
+      <li>Inactive Keryx Gate records that are unverified or pending are automatically deleted after the configured retention period, which defaults to 365 days. Approved and denied Gate decisions remain until replaced by staff so the role and decision can be administered consistently.</li>
       <li>Modmail channels and staff log messages remain in Discord until authorized staff delete them or Discord removes them under its own policies.</li>
       <li>Service logs remain according to the host’s logging configuration and may be rotated automatically.</li>
       <li>Third-party providers apply their own retention rules to information they process.</li>

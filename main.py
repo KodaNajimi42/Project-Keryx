@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 from ai_providers import AIProviderError, create_ai_provider
 from keryx_ai import DailyUsageLimiter, split_discord_message
+from keryx_gate import GateStore, evaluate_gate
 from keryx_modmail import find_modmail_channel, modmail_topic
 
 # --- CONFIGURATION SECTION ---
@@ -38,8 +39,16 @@ AI_MAX_OUTPUT_TOKENS = int(os.getenv('AI_MAX_OUTPUT_TOKENS', '800'))
 AI_USAGE_DATABASE = os.getenv('AI_USAGE_DATABASE', 'keryx_ai_usage.db').strip()
 AI_USAGE_RETENTION_DAYS = int(os.getenv('AI_USAGE_RETENTION_DAYS', '30'))
 AI_PERSONALITY_FILE = os.getenv('AI_PERSONALITY_FILE', 'keryx_personality.txt').strip()
+GATE_ENABLED = os.getenv('GATE_ENABLED', 'false').strip().lower() == 'true'
+GATE_IMAGE_ROLE_ID = int(os.getenv('GATE_IMAGE_ROLE_ID', '0'))
+GATE_LOG_CHANNEL_ID = int(os.getenv('GATE_LOG_CHANNEL_ID', '0'))
+GATE_ACCOUNT_AGE_MONTHS = int(os.getenv('GATE_ACCOUNT_AGE_MONTHS', '2'))
+GATE_MEMBER_AGE_DAYS = int(os.getenv('GATE_MEMBER_AGE_DAYS', '2'))
+GATE_MESSAGE_REQUIREMENT = int(os.getenv('GATE_MESSAGE_REQUIREMENT', '20'))
+GATE_DATABASE = os.getenv('GATE_DATABASE', 'keryx_gate.db').strip()
+GATE_PENDING_RETENTION_DAYS = int(os.getenv('GATE_PENDING_RETENTION_DAYS', '365'))
 KERYX_NAME = "Keryx"
-KERYX_VERSION = "2.0.2"
+KERYX_VERSION = "3.0.0"
 KERYX_BIRTHDAY = "October 10, 2026 at 2:07:32 AM Eastern Daylight Time"
 
 # Parse the comma-separated list of roles to remove for soft jail
@@ -56,6 +65,7 @@ ai_provider = create_ai_provider(
     compatible_base_url=AI_BASE_URL,
 )
 ai_usage = DailyUsageLimiter(AI_USAGE_DATABASE, AI_USAGE_RETENTION_DAYS)
+gate_store = GateStore(GATE_DATABASE, GATE_PENDING_RETENTION_DAYS)
 
 try:
     with open(AI_PERSONALITY_FILE, encoding='utf-8') as personality_file:
@@ -70,11 +80,31 @@ AI_SAFETY_INSTRUCTIONS = (
     "refuse and offer a safer alternative."
 )
 AI_RUNTIME_IDENTITY = (
-    f"Your name is {KERYX_NAME}. You are running Keryx AI Lite version "
+    f"Your name is {KERYX_NAME}. You are running Keryx version "
     f"{KERYX_VERSION}. Your current AI provider is {AI_PROVIDER}, and your "
     f"underlying model identifier is {AI_MODEL}. Your birthday is {KERYX_BIRTHDAY}, "
     f"the moment version 2.0 was published on GitHub. State these accurately if asked."
 )
+
+
+class GateVerifyView(discord.ui.View):
+    """Persistent member-facing button for Keryx Gate."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Verify Image Access",
+        emoji="🛡️",
+        style=discord.ButtonStyle.primary,
+        custom_id="keryx:gate:verify-image-access",
+    )
+    async def verify_image_access(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        await verify_gate_member(interaction)
 
 class Client(commands.Bot):
     def __init__(self):
@@ -85,6 +115,7 @@ class Client(commands.Bot):
         super().__init__(command_prefix='!', intents=intents)
 
     async def setup_hook(self):
+        self.add_view(GateVerifyView())
         # Instantly syncs slash commands to your main server
         self.tree.copy_global_to(guild=discord.Object(id=MAIN_GUILD_ID))
         await self.tree.sync(guild=discord.Object(id=MAIN_GUILD_ID))
@@ -129,6 +160,145 @@ def get_detention_roles(member: discord.Member):
     ]
 
 
+def get_gate_role(guild: discord.Guild):
+    """Return the configured Image Access role, if Gate is configured."""
+    if not GATE_ENABLED or not GATE_IMAGE_ROLE_ID:
+        return None
+    return guild.get_role(GATE_IMAGE_ROLE_ID)
+
+
+def gate_blockers(member: discord.Member):
+    """Evaluate Keryx Gate using Discord metadata and the local message counter."""
+    record = gate_store.get_record(member.id)
+    prison_role = member.guild.get_role(PRISON_ROLE_ID)
+    restricted = bool(prison_role and prison_role in member.roles)
+    return evaluate_gate(
+        account_created_at=member.created_at,
+        joined_at=member.joined_at,
+        message_count=record.message_count,
+        rules_pending=member.pending,
+        restricted=restricted,
+        account_age_months=GATE_ACCOUNT_AGE_MONTHS,
+        member_age_days=GATE_MEMBER_AGE_DAYS,
+        message_requirement=GATE_MESSAGE_REQUIREMENT,
+    )
+
+
+def gate_role_error(member: discord.Member, gate_role: discord.Role) -> str | None:
+    bot_member = member.guild.me
+    if not bot_member:
+        return "Keryx could not find its server membership. Please try again shortly."
+    if gate_role >= bot_member.top_role:
+        return "Keryx's role must be above the Image Access role before it can manage it."
+    if member.top_role >= bot_member.top_role:
+        return "Keryx cannot manage this member because their top role is too high."
+    return None
+
+
+async def send_gate_log(
+    guild: discord.Guild,
+    *,
+    title: str,
+    member: discord.Member,
+    description: str,
+    color: discord.Color,
+):
+    """Send a staff-visible audit entry without allowing accidental pings."""
+    log_channel = guild.get_channel(GATE_LOG_CHANNEL_ID) if GATE_LOG_CHANNEL_ID else None
+    if not log_channel:
+        return
+
+    embed = discord.Embed(title=title, description=description[:4096], color=color)
+    embed.add_field(name="Member", value=f"{member} (`{member.id}`)", inline=False)
+    embed.set_footer(text="Keryx Gate")
+    try:
+        await log_channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"Keryx Gate logging error: {error}")
+
+
+async def verify_gate_member(interaction: discord.Interaction):
+    """Handle a member's self-service Image Access verification request."""
+    if interaction.guild_id != MAIN_GUILD_ID or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            "❌ Keryx Gate can only be used in the main server.", ephemeral=True
+        )
+        return
+
+    gate_role = get_gate_role(interaction.guild)
+    if not gate_role:
+        await interaction.response.send_message(
+            "⚠️ Keryx Gate is not configured yet. Please contact staff.", ephemeral=True
+        )
+        return
+
+    hierarchy_error = gate_role_error(interaction.user, gate_role)
+    if hierarchy_error:
+        await interaction.response.send_message(f"❌ {hierarchy_error}", ephemeral=True)
+        return
+
+    record = gate_store.get_record(interaction.user.id)
+    if record.status == "denied":
+        await interaction.response.send_message(
+            "⛔ Your Image Access request needs staff review. Please contact staff.",
+            ephemeral=True,
+        )
+        return
+
+    if gate_role in interaction.user.roles:
+        gate_store.set_status(interaction.user.id, "approved", "Image Access role already present")
+        await interaction.response.send_message(
+            "✅ You already have Image Access.", ephemeral=True
+        )
+        return
+
+    evaluation = gate_blockers(interaction.user)
+    if not evaluation.eligible:
+        gate_store.set_status(
+            interaction.user.id,
+            "pending",
+            " ".join(evaluation.blockers),
+        )
+        requirements = "\n".join(f"• {blocker}" for blocker in evaluation.blockers)
+        await interaction.response.send_message(
+            f"⏳ You are not eligible for Image Access yet:\n{requirements}",
+            ephemeral=True,
+        )
+        return
+
+    try:
+        await interaction.user.add_roles(
+            gate_role,
+            reason=f"Keryx Gate automatic approval for {interaction.user} ({interaction.user.id})",
+        )
+    except (discord.Forbidden, discord.HTTPException) as error:
+        await interaction.response.send_message(
+            "⚠️ Keryx could not grant Image Access. Staff have been notified.",
+            ephemeral=True,
+        )
+        await send_gate_log(
+            interaction.guild,
+            title="⚠️ Keryx Gate approval failed",
+            member=interaction.user,
+            description=str(error),
+            color=discord.Color.orange(),
+        )
+        return
+
+    gate_store.set_status(interaction.user.id, "approved", "Automatically approved")
+    await interaction.response.send_message(
+        f"✅ You now have the **{gate_role.name}** role and can post images where the role is allowed.",
+        ephemeral=True,
+    )
+    await send_gate_log(
+        interaction.guild,
+        title="✅ Keryx Gate approved",
+        member=interaction.user,
+        description="Automatically granted Image Access after meeting all requirements.",
+        color=discord.Color.green(),
+    )
+
+
 async def apply_detention(member: discord.Member, reason: str):
     """Remove configured access roles and apply the Prison role."""
     prison_role = member.guild.get_role(PRISON_ROLE_ID)
@@ -155,6 +325,187 @@ async def apply_detention(member: discord.Member, reason: str):
 @client.tree.command(name="ping", description="Check the bot's latency")
 async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(f'🏓 Pong! Latency: {round(client.latency * 1000)}ms')
+
+
+# --- KERYX GATE ---
+async def require_gate_staff_context(interaction: discord.Interaction):
+    """Validate the main-server Gate configuration for a staff command."""
+    if interaction.guild_id != MAIN_GUILD_ID or not interaction.guild:
+        await interaction.response.send_message(
+            "❌ Keryx Gate commands can only be used in the main server.", ephemeral=True
+        )
+        return None
+
+    gate_role = get_gate_role(interaction.guild)
+    if not gate_role:
+        await interaction.response.send_message(
+            "⚠️ Keryx Gate is disabled or the Image Access role ID is invalid.",
+            ephemeral=True,
+        )
+        return None
+
+    return gate_role
+
+
+@client.tree.command(name="gate-post", description="Post the Keryx Gate verification panel")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def gate_post(interaction: discord.Interaction):
+    gate_role = await require_gate_staff_context(interaction)
+    if not gate_role:
+        return
+
+    embed = discord.Embed(
+        title="🛡️ Keryx Gate: Image Access",
+        description=(
+            "Press the button below when you are ready to verify for Image Access.\n\n"
+            f"• Discord account at least **{GATE_ACCOUNT_AGE_MONTHS} months** old\n"
+            f"• In this server for at least **{GATE_MEMBER_AGE_DAYS} days**\n"
+            f"• At least **{GATE_MESSAGE_REQUIREMENT} messages** sent in this server\n"
+            "• Discord Rules Screening completed\n"
+            "• No active Keryx restriction"
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.set_footer(text="Keryx Gate checks only Discord account/server metadata and message counts.")
+    await interaction.response.send_message(embed=embed, view=GateVerifyView())
+
+
+@client.tree.command(name="gate-status", description="Check a member's Keryx Gate status")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.describe(member="Member whose Gate status to inspect")
+async def gate_status(interaction: discord.Interaction, member: discord.Member):
+    gate_role = await require_gate_staff_context(interaction)
+    if not gate_role:
+        return
+
+    record = gate_store.get_record(member.id)
+    evaluation = gate_blockers(member)
+    embed = discord.Embed(
+        title=f"🛡️ Keryx Gate: {member.display_name}",
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(name="Status", value=record.status.title(), inline=True)
+    embed.add_field(
+        name="Image Access",
+        value="Granted" if gate_role in member.roles else "Not granted",
+        inline=True,
+    )
+    embed.add_field(
+        name="Server messages",
+        value=f"{record.message_count} / {GATE_MESSAGE_REQUIREMENT}",
+        inline=True,
+    )
+    if record.reason:
+        embed.add_field(name="Recorded reason", value=record.reason[:1024], inline=False)
+    if evaluation.blockers:
+        embed.add_field(
+            name="Current requirements",
+            value="\n".join(f"• {blocker}" for blocker in evaluation.blockers)[:1024],
+            inline=False,
+        )
+    else:
+        embed.add_field(name="Current requirements", value="✅ All automatic checks pass.", inline=False)
+    embed.set_footer(text=f"User ID: {member.id}")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@client.tree.command(name="gate-approve", description="Manually grant a member Image Access")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.describe(member="Member to approve", reason="Why staff approved this member")
+async def gate_approve(interaction: discord.Interaction, member: discord.Member, reason: str = "Staff approval"):
+    gate_role = await require_gate_staff_context(interaction)
+    if not gate_role:
+        return
+
+    is_valid, error_msg = check_hierarchy(interaction, member)
+    if not is_valid:
+        await interaction.response.send_message(error_msg, ephemeral=True)
+        return
+
+    hierarchy_error = gate_role_error(member, gate_role)
+    if hierarchy_error:
+        await interaction.response.send_message(f"❌ {hierarchy_error}", ephemeral=True)
+        return
+
+    try:
+        if gate_role not in member.roles:
+            await member.add_roles(
+                gate_role,
+                reason=f"Keryx Gate staff approval by {interaction.user} ({interaction.user.id}): {reason[:400]}",
+            )
+    except (discord.Forbidden, discord.HTTPException) as error:
+        await interaction.response.send_message(f"❌ Could not grant Image Access: {error}", ephemeral=True)
+        return
+
+    gate_store.set_status(member.id, "approved", f"Staff approved: {reason[:400]}")
+    await interaction.response.send_message(
+        f"✅ Granted **{gate_role.name}** to {member.mention}.", ephemeral=True
+    )
+    await send_gate_log(
+        interaction.guild,
+        title="✅ Keryx Gate staff approval",
+        member=member,
+        description=f"Approved by {interaction.user} (`{interaction.user.id}`).\nReason: {reason[:1000]}",
+        color=discord.Color.green(),
+    )
+
+
+async def deny_or_revoke_gate_member(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    reason: str,
+    *,
+    action: str,
+):
+    gate_role = await require_gate_staff_context(interaction)
+    if not gate_role:
+        return
+
+    is_valid, error_msg = check_hierarchy(interaction, member)
+    if not is_valid:
+        await interaction.response.send_message(error_msg, ephemeral=True)
+        return
+
+    hierarchy_error = gate_role_error(member, gate_role)
+    if hierarchy_error:
+        await interaction.response.send_message(f"❌ {hierarchy_error}", ephemeral=True)
+        return
+
+    try:
+        if gate_role in member.roles:
+            await member.remove_roles(
+                gate_role,
+                reason=f"Keryx Gate {action.lower()} by {interaction.user} ({interaction.user.id}): {reason[:400]}",
+            )
+    except (discord.Forbidden, discord.HTTPException) as error:
+        await interaction.response.send_message(f"❌ Could not remove Image Access: {error}", ephemeral=True)
+        return
+
+    gate_store.set_status(member.id, "denied", f"{action}: {reason[:400]}")
+    await interaction.response.send_message(
+        f"⛔ {action} Image Access for {member.mention}.", ephemeral=True
+    )
+    await send_gate_log(
+        interaction.guild,
+        title=f"⛔ Keryx Gate {action.lower()}",
+        member=member,
+        description=f"By {interaction.user} (`{interaction.user.id}`).\nReason: {reason[:1000]}",
+        color=discord.Color.red(),
+    )
+
+
+@client.tree.command(name="gate-deny", description="Deny a member's Image Access request")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.describe(member="Member to deny", reason="Why this request was denied")
+async def gate_deny(interaction: discord.Interaction, member: discord.Member, reason: str):
+    await deny_or_revoke_gate_member(interaction, member, reason, action="Denied")
+
+
+@client.tree.command(name="gate-revoke", description="Remove a member's Image Access")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.describe(member="Member whose access to revoke", reason="Why access is being removed")
+async def gate_revoke(interaction: discord.Interaction, member: discord.Member, reason: str):
+    await deny_or_revoke_gate_member(interaction, member, reason, action="Revoked")
 
 
 # --- COMMAND: HONEYPOT WARNING ---
@@ -449,7 +800,20 @@ async def on_message(message):
                 )
         return
 
-    # CASE 2: User sends a Direct Message to the bot
+    # CASE 2: Count main-server activity for Keryx Gate. Only the numeric total
+    # is stored; Keryx Gate never stores a member's message content.
+    if (
+        GATE_ENABLED
+        and message.guild
+        and message.guild.id == MAIN_GUILD_ID
+        and isinstance(message.author, discord.Member)
+    ):
+        try:
+            gate_store.increment_message(message.author.id)
+        except Exception as error:
+            print(f"Keryx Gate message-count error: {error}")
+
+    # CASE 3: User sends a Direct Message to the bot
     if isinstance(message.channel, discord.DMChannel):
         staff_guild = client.get_guild(STAFF_GUILD_ID)
         if not staff_guild:
@@ -482,7 +846,7 @@ async def on_message(message):
             await mail_channel.send(embed=embed)
         await message.add_reaction("✅") # Confirm to user it was sent
 
-    # CASE 3: Staff replies inside the Modmail Category
+    # CASE 4: Staff replies inside the Modmail Category
     elif message.channel.category and message.channel.category.id == MODMAIL_CATEGORY_ID:
         try:
             # Extract the user's ID from the channel topic

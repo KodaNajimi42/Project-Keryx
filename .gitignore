@@ -15,3 +15,8 @@ venv/
 keryx_ai_usage.db
 keryx_ai_usage.db-shm
 keryx_ai_usage.db-wal
+
+# Ignore Keryx Gate's local eligibility database
+keryx_gate.db
+keryx_gate.db-shm
+keryx_gate.db-wal
