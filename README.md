@@ -1,3 +1,5 @@
+![Keryx Gate](assets/keryx-gate-wordmark.png)
+
 # Project Keryx
 
 Keryx is a privacy-conscious Discord moderation, utility, and community-assistance bot. It combines manual jail tools, a two-way modmail relay, predefined role assignment, an automated honeypot defense, Keryx Gate image-access verification, and a controlled Gemini-powered `/ask` command.
